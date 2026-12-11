@@ -1,0 +1,14 @@
+{
+  "name": "ai-vpn-checker",
+  "version": "1.0.0",
+  "description": "Scanner for VLESS/VMess/Trojan proxies checking Antigravity, Gemini, OpenAI, Claude compatibility",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js --web",
+    "cli": "node index.js",
+    "clip": "node index.js --clip"
+  },
+  "keywords": ["vpn", "vless", "antigravity", "gemini", "openai", "claude", "checker"],
+  "author": "",
+  "license": "MIT"
+}

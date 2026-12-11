@@ -1,0 +1,14 @@
+# Личные ссылки, подписки и результаты сканирования
+links.txt
+allvpn_links.txt
+results.json
+working_for_antigravity.txt
+
+# Временные конфиги Xray
+tmp_cfg_*.json
+
+# Зависимости и переменные окружения
+node_modules/
+.env
+.env.*
+*.log
