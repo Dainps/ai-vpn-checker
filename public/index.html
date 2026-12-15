@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI VPN Checker</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header><div class="wrap bar">
+    <div class="brand">
+      <svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true">
+        <rect width="40" height="40" rx="12" fill="var(--accent)"/>
+        <path d="M7 21h7l4-11 5 20 4-9h6" stroke="#052427" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>AI VPN Checker <span id="version"></span>
+    </div>
+    <div class="actions">
+      <button id="theme" class="icon" aria-label="Сменить тему" title="Сменить тему" data-icon="sun"></button>
+      <button id="settings" data-icon="settings" aria-label="Настройки"><span>Настройки</span></button>
+    </div>
+  </div></header>
+  <main class="wrap">
+    <div class="title bar">
+      <h1>Проверка серверов</h1>
+      <button id="health" class="pill" title="Открыть диагностику">Диагностика…</button>
+    </div>
+    <section class="grid">
+      <div class="card source">
+        <div class="bar">
+          <h2><label for="links">Список серверов</label></h2>
+          <div class="actions">
+            <button id="file" class="text" data-icon="file">Из файла</button>
+            <input id="upload" type="file" accept=".txt,.json" hidden>
+            <button id="paste" class="text" data-icon="clipboard">Вставить</button>
+          </div>
+        </div>
+        <div class="editor">
+          <textarea id="links" spellcheck="false" placeholder="Вставьте ссылки или URL подписки, по одной на строку&#10;VLESS, VMess, Trojan, Shadowsocks или Xray JSON"></textarea>
+          <button id="clear" class="icon" data-icon="x" title="Очистить" aria-label="Очистить список" hidden></button>
+        </div>
+        <div class="bar bottom">
+          <label class="switch"><input type="checkbox" id="direct" checked>Мимо системного VPN</label>
+          <button id="start" class="primary" data-icon="play">Начать проверку</button>
+          <div class="actions" id="controls" hidden>
+            <button id="pause" data-icon="pause">Пауза</button>
+            <button id="stop" class="danger" data-icon="stop">Стоп</button>
+          </div>
+        </div>
+      </div>
+      <div class="card summary">
+        <div class="bar"><h2>Сводка</h2><span id="state" role="status">Ожидание</span></div>
+        <div class="stats">
+          <div class="ring">
+            <svg viewBox="0 0 140 140" aria-hidden="true">
+              <circle cx="70" cy="70" r="67" stroke="var(--line)" stroke-width="4" stroke-dasharray="1.5 5.516"/>
+              <circle cx="70" cy="70" r="56" stroke="var(--track)"/>
+              <circle cx="70" cy="70" r="56" stroke="var(--accent)" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100" id="arc"/>
+            </svg>
+            <strong id="percent">0%</strong><small>проверено</small>
+          </div>
+          <dl>
+            <div><dt>Всего</dt><dd id="total">0</dd></div>
+            <div><dt><i class="green"></i>С ответом</dt><dd id="online">0</dd></div>
+            <div><dt><i class="red"></i>Без ответа</dt><dd id="failed">0</dd></div>
+            <div><dt><i></i>Осталось</dt><dd id="left">0</dd></div>
+          </dl>
+        </div>
+        <div id="progress">Добавьте серверы для проверки</div>
+      </div>
+    </section>
+    <div id="warning" role="alert" hidden></div>
+    <section class="card results">
+      <div class="bar resultTitle">
+        <h2>Результаты <span id="count">0</span></h2>
+        <div class="actions">
+          <button id="top" data-icon="copy" disabled>Скопировать лучшие</button>
+          <button id="export" data-icon="download" disabled>Экспорт</button>
+        </div>
+      </div>
+      <div class="filters">
+        <label class="search" data-icon="search"><input type="search" id="search" placeholder="Поиск по имени или адресу" aria-label="Поиск по имени или адресу"></label>
+        <select id="country" aria-label="Страна"><option value="">Все страны</option></select>
+        <select id="protocol" aria-label="Протокол"><option value="">Все протоколы</option></select>
+        <select id="status" aria-label="Статус">
+          <option value="">Все статусы</option><option value="up">С ответом</option>
+          <option value="down">Без ответа</option><option value="anti">Antigravity ✓</option>
+          <option value="openai">ChatGPT ✓</option><option value="claude">Claude ✓</option>
+          <option value="all">Все сервисы ✓</option>
+        </select>
+        <button id="reset" class="icon" data-icon="reset" title="Сбросить фильтры" aria-label="Сбросить фильтры"></button>
+      </div>
+      <table>
+        <thead><tr>
+          <th><button data-sort="name">Сервер</button></th>
+          <th><button data-sort="country">Страна</button></th>
+          <th title="Среднее время HTTP-ответов сервисов"><button data-sort="latencyMs">HTTP, мс</button></th>
+          <th><button data-sort="antigravity">Antigravity</button></th>
+          <th><button data-sort="openai">ChatGPT</button></th>
+          <th><button data-sort="claude">Claude</button></th>
+          <th><button data-sort="score">Балл</button></th>
+          <th aria-label="Действия"></th>
+        </tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <div class="empty" id="empty">
+        <svg viewBox="0 0 172 80" fill="none" stroke="currentColor" aria-hidden="true">
+          <defs><linearGradient id="fade"><stop stop-color="currentColor" stop-opacity="0"/><stop offset=".5" stop-color="currentColor"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs>
+          <path d="M0 22H172M0 40H172M0 58H172" stroke="url(#fade)" opacity=".25" stroke-dasharray="3 4"/>
+          <g transform="translate(86 40)">
+            <circle r="37" opacity=".18"/><circle r="28" opacity=".35"/><circle r="16" opacity=".45"/>
+            <path d="M0 0L-1-28A28 28 0 0 1 24-14Z" fill="currentColor" opacity=".14"/>
+            <path d="M0 0L24-14" stroke-width="2"/>
+            <g fill="currentColor"><circle r="2.6"/><circle cx="-14" cy="-12" r="2"/><circle cx="9" cy="17" r="2"/></g>
+          </g>
+        </svg>
+        <strong id="emptyTitle">Здесь появятся результаты</strong>
+        <span id="emptyHint">Во время проверки таблица обновляется автоматически</span>
+      </div>
+      <div id="paging" class="bar" hidden><span id="range"></span><div class="actions"><button id="prev">Назад</button><button id="next">Далее</button></div></div>
+    </section>
+    <footer>Оценка по HTTP-ответам не гарантирует доступ к аккаунту или API.</footer>
+  </main>
+
+  <dialog id="prefs">
+    <div class="bar"><h2>Настройки</h2><button class="icon" data-icon="x" data-close aria-label="Закрыть"></button></div>
+    <form id="options">
+      <label>User-Agent подписки<select id="ua"><option>v2rayN/7.0</option><option>Happ/4.3.0</option><option>v2RayTun/2.0</option></select></label>
+      <label>HWID устройства<input id="hwid" type="password" placeholder="Если требуется для подписки" autocomplete="off"></label>
+      <label class="switch"><input id="remember" type="checkbox">Запомнить HWID в этом браузере</label>
+      <section><h3>Диагностика</h3><div id="info"></div>
+        <details><summary>Настроить Xray и число проверок</summary>
+          <label>Путь к xray.exe<input id="path" spellcheck="false"></label>
+          <label>Одновременных проверок<select id="workers"><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
+          <button type="button" id="config" data-icon="download">Скачать config.json</button>
+          <p>Поместите файл рядом с index.js и перезапустите приложение. Переменная XRAY_PATH имеет приоритет.</p>
+        </details>
+      </section>
+      <button class="primary">Сохранить настройки браузера</button>
+    </form>
+  </dialog>
+  <dialog id="download">
+    <div class="bar"><h2>Экспорт результатов</h2><button class="icon" data-icon="x" data-close aria-label="Закрыть"></button></div>
+    <p id="exportCount"></p>
+    <button id="csv" data-icon="download">Скачать CSV без ссылок</button>
+    <button id="copyAll" data-icon="copy">Скопировать ссылки</button>
+    <p>Ссылки могут содержать пароли и идентификаторы подключения.</p>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

@@ -1,7 +1,9 @@
 const fs = require('fs');
 const path = require('path');
 const { expandInput } = require('./parser');
-const { testSingleNode, detectPhysicalInterface } = require('./xrayRunner');
+const { Scan, saveResults } = require('./scan');
+const { config, diagnostics } = require('./config');
+const { detectPhysicalInterface } = require('./xrayRunner');
 const { startWebServer } = require('./webServer');
 const { execSync } = require('child_process');
 
@@ -81,84 +83,42 @@ async function runCli() {
 
     console.log(`${C.gray}Обработка и загрузка подписок...${C.reset}`);
     const nodes = await expandInput(inputData);
+    for (const warning of nodes.warnings) console.warn(warning);
 
     if (nodes.length === 0) {
         console.log(`${C.red}Не найдено ни одного рабочего сервера! Проверьте ссылки.${C.reset}`);
         return;
     }
 
-    const phys = detectPhysicalInterface(true);
-    if (phys) {
-        console.log(`${C.cyan}🔌 Прямой выход мимо VPN: ${phys.name} (${phys.ip})${C.reset}`);
-    }
-    console.log(`${C.green}Найдено уникальных серверов для проверки: ${nodes.length}${C.reset}`);
-    console.log(`${C.gray}Запуск параллельной проверки (4 потока)...${C.reset}\n`);
-
-    const results = new Array(nodes.length);
-    let completed = 0;
-    let nextIdx = 0;
-    const CONCURRENCY = 4;
-
-    const workers = Array(CONCURRENCY).fill(0).map(async (_, workerId) => {
-        while (nextIdx < nodes.length) {
-            const current = nextIdx++;
-            const node = nodes[current];
-            const port = 25100 + workerId * 5;
-
-            const res = await testSingleNode(node, port);
-            results[current] = res;
-            completed++;
-
-            const anti = res.ai?.antigravity?.ok ? `${C.green}✓ Antigravity${C.reset}` : `${C.red}✗ Antigravity${C.reset}`;
-            const oai = res.ai?.openai?.ok ? `${C.green}✓ ChatGPT${C.reset}` : `${C.red}✗ ChatGPT${C.reset}`;
-            const claude = res.ai?.claude?.ok ? `${C.green}✓ Claude${C.reset}` : `${C.red}✗ Claude${C.reset}`;
-            const statusStr = res.alive ? `${res.latencyMs}ms | ${res.country} (${res.isp}) | ${anti} | ${oai} | ${claude}` : `${C.red}ОФФЛАЙН (${res.error || 'Ошибка'})${C.reset}`;
-
-            console.log(`${C.gray}[${completed}/${nodes.length}]${C.reset} ${C.bold}${node.name}${C.reset} (${node.host}) -> ${statusStr}`);
-        }
+    const issues = diagnostics(config);
+    if (issues.length) throw new Error(issues.join(' '));
+    const directInterface = detectPhysicalInterface(true);
+    if (directInterface) console.log('Сетевой интерфейс —', directInterface.name);
+    console.log('Конфигураций для проверки —', nodes.length);
+    const scan = new Scan();
+    const interrupt = () => scan.stop();
+    process.once('SIGINT', interrupt);
+    const results = await scan.run(nodes, { directInterface }, (row, done, total) => {
+        console.log(`[${done}/${total}] ${row.name} — ${row.error || row.country || 'нет геоданных'}`);
     });
-
-    await Promise.all(workers);
-
-    // Sort: score desc, then latency asc
-    results.sort((a, b) => (b.score - a.score) || (a.latencyMs - b.latencyMs));
-
-    // Print Final Table
-    console.log(`\n${C.bold}=== СВОДНЫЙ РЕЗУЛЬТАТ ===${C.reset}`);
-    console.log(`${'#'.padEnd(3)} | ${'Рейтинг'.padEnd(16)} | ${'Сервер'.padEnd(25)} | ${'Пинг'.padEnd(7)} | ${'Локация'.padEnd(18)} | ${'Antigravity'.padEnd(14)} | ${'ChatGPT'.padEnd(10)} | ${'Claude'.padEnd(10)}`);
-    console.log('-'.repeat(115));
-
-    results.forEach((r, idx) => {
-        const num = String(idx + 1).padEnd(3);
-        let badge = `${C.red}❌ Не годен${C.reset}`.padEnd(24);
-        if (!r.alive) badge = `${C.gray}💀 Оффлайн${C.reset}`.padEnd(24);
-        else if (r.score >= 3) badge = `${C.green}⭐ ТОП ДЛЯ ИИ${C.reset}`.padEnd(24);
-        else if (r.ai?.antigravity?.ok) badge = `${C.green}🟢 Antigravity OK${C.reset}`.padEnd(24);
-        else if (r.score >= 1) badge = `${C.yellow}⚠️ Частично${C.reset}`.padEnd(24);
-
-        const srvName = (r.name.length > 23 ? r.name.slice(0, 20) + '...' : r.name).padEnd(25);
-        const ping = (r.alive ? `${r.latencyMs}ms` : '—').padEnd(7);
-        const loc = (r.alive ? `${r.country}`.slice(0, 16) : '—').padEnd(18);
-
-        const antiStr = r.ai?.antigravity?.ok ? `${C.green}✓ Доступен${C.reset}` : `${C.red}✗ Блок${C.reset}`;
-        const oaiStr = r.ai?.openai?.ok ? `${C.green}✓ OK${C.reset}` : `${C.red}✗ Блок${C.reset}`;
-        const claudeStr = r.ai?.claude?.ok ? `${C.green}✓ OK${C.reset}` : `${C.red}✗ 403${C.reset}`;
-
-        console.log(`${num} | ${badge} | ${srvName} | ${ping} | ${loc} | ${antiStr.padEnd(22)} | ${oaiStr.padEnd(18)} | ${claudeStr.padEnd(18)}`);
-    });
-
-    console.log('-'.repeat(115));
-
-    fs.writeFileSync(path.join(__dirname, 'results.json'), JSON.stringify(results, null, 2));
-
-    const topAntiLinks = results.filter(r => r.alive && r.ai?.antigravity?.ok).map(r => r.rawLink);
-    if (topAntiLinks.length > 0) {
-        fs.writeFileSync(path.join(__dirname, 'working_for_antigravity.txt'), topAntiLinks.join('\n'));
-        console.log(`\n${C.green}${C.bold}🎉 Найдено ${topAntiLinks.length} серверов, на которых работает Antigravity!${C.reset}`);
-        console.log(`Они сохранены в файл: ${C.cyan}working_for_antigravity.txt${C.reset}`);
-    } else {
-        console.log(`\n${C.yellow}⚠️ Ни один из проверенных серверов не прошёл проверку для Antigravity.${C.reset}`);
+    process.removeListener('SIGINT', interrupt);
+    if (scan.signal.aborted) {
+        console.log('Проверка остановлена. Последний полный отчёт сохранён без изменений.');
+        return;
     }
+    const label = item => item ? (item.ok ? '✓ ' : '') + item.status : '—';
+    console.table(results.map(r => ({
+        Сервер: r.name, Страна: r.country || '—', 'HTTP, мс': r.latencyMs ?? '—',
+        'Antigravity / Gemini': label(r.ai?.antigravity),
+        ChatGPT: label(r.ai?.openai), Claude: label(r.ai?.claude),
+        Диагностика: r.error || r.geoError || '—'
+    })));
+    saveResults(results);
+    console.log('Результаты в results.json. Подходящих для Antigravity —',
+        results.filter(r => r.ai?.antigravity?.ok).length);
 }
 
-runCli().catch(console.error);
+runCli().catch(err => {
+    console.error(err.message);
+    process.exitCode = 1;
+});

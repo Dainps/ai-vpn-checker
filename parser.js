@@ -14,10 +14,12 @@ function fetchSubscription(url, options = {}, redirectCount = 0) {
         if (options.hwid && options.hwid.trim()) {
             headers['x-hwid'] = options.hwid.trim();
         }
-        client.get(url, { headers, timeout: 15000 }, (res) => {
+        const request = client.get(url, { headers, signal: options.signal, timeout: 15000 }, (res) => {
             if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
-                const nextUrl = new URL(res.headers.location, url).toString();
                 res.resume();
+                let nextUrl;
+                try { nextUrl = new URL(res.headers.location, url).toString(); }
+                catch { return reject(new Error('Некорректное перенаправление')); }
                 return resolve(fetchSubscription(nextUrl, options, redirectCount + 1));
             }
             if (res.statusCode >= 400) {
@@ -25,6 +27,8 @@ function fetchSubscription(url, options = {}, redirectCount = 0) {
                 return reject(new Error(`HTTP ${res.statusCode}`));
             }
             let data = '';
+            res.setEncoding('utf8');
+            res.on('error', reject);
             res.on('data', chunk => data += chunk);
             res.on('end', () => {
                 const text = data.trim();
@@ -38,15 +42,28 @@ function fetchSubscription(url, options = {}, redirectCount = 0) {
                 resolve(text);
             });
         }).on('error', reject);
+        request.on('timeout', () => request.destroy(new Error('Таймаут подписки')));
     });
 }
 
+function formatHost(host) {
+    return host.includes(':') ? '[' + host + ']' : host;
+}
+
+function splitEndpoint(value) {
+    if (value.startsWith('[')) {
+        const end = value.indexOf(']');
+        return [value.slice(1, end), value.slice(end + 2)];
+    }
+    return value.split(':');
+}
+
 function xrayOutboundToNode(o, remarks = '') {
-    const proto = o && o.protocol;
+    const proto = o?.protocol;
     if (!['vless', 'vmess', 'trojan', 'shadowsocks'].includes(proto)) return null;
     const st = o.settings || {};
     const ss = o.streamSettings || { network: 'tcp', security: 'none' };
-    const name = (remarks || o.tag || '').trim();
+    const name = String(remarks || o.tag || '').trim();
 
     if (proto === 'vless') {
         const v = (st.vnext && st.vnext[0]) || {};
@@ -96,10 +113,38 @@ function xrayOutboundToNode(o, remarks = '') {
         };
     }
 
+    if (proto === 'vmess') {
+        const v = st.vnext?.[0];
+        const user = v?.users?.[0];
+        if (!v?.address || !user?.id) return null;
+        const data = {
+            v: '2', ps: name, add: v.address, port: v.port, id: user.id, aid: user.alterId || 0,
+            net: ss.network, tls: ss.security, sni: ss.tlsSettings?.serverName,
+            host: ss.wsSettings?.headers?.Host, path: ss.wsSettings?.path || ss.grpcSettings?.serviceName
+        };
+        const rawLink = 'vmess://' + Buffer.from(JSON.stringify(data)).toString('base64');
+        return { ...parseVmess(rawLink), streamSettings: ss };
+    }
+
+    if (proto === 'shadowsocks') {
+        const server = st.servers?.[0];
+        if (!server?.address || !server.password || !server.method) return null;
+        const { address: host, password, method, port } = server;
+        const user = Buffer.from(method + ':' + password).toString('base64url');
+        const label = name || host + ':' + port;
+        const rawLink = 'ss://' + user + '@' + formatHost(host) + ':' + port + '#' + encodeURIComponent(label);
+        return { protocol: proto, host, port: Number(port), name: label, password, method, rawLink, streamSettings: ss };
+    }
+
     if (proto === 'trojan') {
         const s = (st.servers && st.servers[0]) || {};
         if (!s.address || !s.password) return null;
-        const rawLink = `trojan://${encodeURIComponent(s.password)}@${s.address}:${s.port}#${encodeURIComponent(name || `${s.address}:${s.port}`)}`;
+        const params = new URLSearchParams({ type: ss.network || 'tcp', security: ss.security || 'tls' });
+        if (ss.tlsSettings?.serverName) params.set('sni', ss.tlsSettings.serverName);
+        if (ss.wsSettings?.path) params.set('path', ss.wsSettings.path);
+        if (ss.wsSettings?.headers?.Host) params.set('host', ss.wsSettings.headers.Host);
+        if (ss.grpcSettings?.serviceName) params.set('serviceName', ss.grpcSettings.serviceName);
+        const rawLink = `trojan://${encodeURIComponent(s.password)}@${formatHost(s.address)}:${s.port}?${params}#${encodeURIComponent(name || `${s.address}:${s.port}`)}`;
         return {
             protocol: 'trojan',
             rawLink,
@@ -123,7 +168,8 @@ function parseXrayJsonConfigs(jsonText) {
             if (!cfg || !Array.isArray(cfg.outbounds)) continue;
             const remarks = cfg.remarks || '';
             for (const o of cfg.outbounds) {
-                const n = xrayOutboundToNode(o, remarks);
+                let n;
+                try { n = xrayOutboundToNode(o, remarks); } catch { continue; }
                 if (n && n.host !== '0.0.0.0' && n.host !== '127.0.0.1' && n.uuid !== '00000000-0000-0000-0000-000000000000') {
                     nodes.push(n);
                 }
@@ -187,7 +233,7 @@ function parseVless(raw) {
         host = hostPort.slice(1, closeB);
         port = hostPort.slice(closeB + 2);
     } else {
-        const parts = hostPort.split(':');
+        const parts = splitEndpoint(hostPort);
         host = parts[0];
         port = parts[1] || '443';
     }
@@ -263,7 +309,7 @@ function parseTrojan(raw) {
 
     const atIdx = mainPart.indexOf('@');
     if (atIdx === -1) return null;
-    const password = mainPart.slice(0, atIdx);
+    const password = decodeURIComponent(mainPart.slice(0, atIdx));
 
     const afterAt = mainPart.slice(atIdx + 1);
     const qIdx = afterAt.indexOf('?');
@@ -274,7 +320,7 @@ function parseTrojan(raw) {
         queryStr = afterAt.slice(qIdx + 1);
     }
 
-    const parts = hostPort.split(':');
+    const parts = splitEndpoint(hostPort);
     const host = parts[0];
     const port = parseInt(parts[1] || '443', 10);
     const params = Object.fromEntries(new URLSearchParams(queryStr));
@@ -328,6 +374,9 @@ function parseVmess(raw) {
             };
         }
 
+        if (streamSettings.network === 'grpc') {
+            streamSettings.grpcSettings = { serviceName: v.path || '' };
+        }
         if (streamSettings.network === 'ws') {
             streamSettings.wsSettings = {
                 path: v.path || '/',
@@ -350,6 +399,11 @@ function parseVmess(raw) {
     }
 }
 
+function splitCredentials(value) {
+    const index = value.indexOf(':');
+    return [value.slice(0, index), value.slice(index + 1)];
+}
+
 function parseShadowsocks(raw) {
     try {
         const hashIdx = raw.indexOf('#');
@@ -365,16 +419,16 @@ function parseShadowsocks(raw) {
             const [userinfo, hostport] = mainPart.split('@');
             const decodedUser = Buffer.from(userinfo, 'base64').toString('utf-8');
             if (decodedUser.includes(':')) {
-                [method, password] = decodedUser.split(':');
+                [method, password] = splitCredentials(decodedUser);
             } else {
-                [method, password] = userinfo.split(':');
+                [method, password] = splitCredentials(userinfo);
             }
-            [host, port] = hostport.split(':');
+            [host, port] = splitEndpoint(hostport);
         } else {
             const decoded = Buffer.from(mainPart, 'base64').toString('utf-8');
             const at = decoded.indexOf('@');
-            [method, password] = decoded.slice(0, at).split(':');
-            [host, port] = decoded.slice(at + 1).split(':');
+            [method, password] = splitCredentials(decoded.slice(0, at));
+            [host, port] = splitEndpoint(decoded.slice(at + 1));
         }
 
         return {
@@ -403,6 +457,7 @@ async function expandInput(inputData, options = {}) {
     } else {
         const rawLines = trimmedAll.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
         for (const line of rawLines) {
+            options.signal?.throwIfAborted();
             if (line.startsWith('http://') || line.startsWith('https://')) {
                 try {
                     const subText = await fetchSubscription(line, options);
@@ -422,8 +477,8 @@ async function expandInput(inputData, options = {}) {
                         allLinks.push(...subLines);
                     }
                 } catch (err) {
-                    warnings.push(`Ошибка загрузки ${line}: ${err.message}`);
-                    console.error(`Ошибка загрузки подписки:`, err.message);
+                    options.signal?.throwIfAborted();
+                    warnings.push('Ошибка загрузки подписки — ' + (err.code || (/^(HTTP \d+|Таймаут подписки)$/.test(err.message) ? err.message : 'нет ответа')));
                 }
             } else {
                 allLinks.push(line);
@@ -435,12 +490,18 @@ async function expandInput(inputData, options = {}) {
     const nodes = [];
     const candidates = [...directNodes];
     for (const link of allLinks) {
-        const node = parseLink(link);
-        if (node) candidates.push(node);
+        try {
+            const node = parseLink(link);
+            if (node) candidates.push(node);
+        } catch { warnings.push('Пропущена некорректная ссылка'); }
     }
 
     for (const node of candidates) {
-        const key = `${node.protocol}://${node.host}:${node.port}/${node.uuid || node.password || ''}`;
+        if (typeof node.host !== 'string' || !node.host || !(node.uuid || node.password) || !Number.isInteger(node.port) || node.port < 1 || node.port > 65535) {
+            warnings.push('Пропущена конфигурация без адреса, порта или данных подключения');
+            continue;
+        }
+        const key = JSON.stringify(buildXrayConfig(node, 0).outbounds);
         if (!seen.has(key)) {
             seen.add(key);
             nodes.push(node);

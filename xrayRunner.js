@@ -5,7 +5,9 @@ const { spawn } = require('child_process');
 const { buildXrayConfig } = require('./parser');
 const { testNode } = require('./checker');
 
-const XRAY_PATH = 'C:\\Program Files\\FlyFrogLLC\\Happ\\core\\xray.exe';
+const { config } = require('./config');
+const { setTimeout: delay } = require('node:timers/promises');
+const XRAY_PATH = config.xrayPath;
 
 const VIRTUAL_IFACE_RE = /happ|xray|sing|tun|tap|wintun|wireguard|tailscale|zerotier|openvpn|amnezia|nekobox|clash|v2ray|warp|cloudflare|vethernet|wsl|docker|vmware|virtualbox|hyper-v|bluetooth|loopback|pseudo|isatap|teredo/i;
 const PREFERRED_IFACE_RE = /ethernet|wi-?fi|wlan|беспровод|локальн|lan/i;
@@ -39,59 +41,43 @@ function detectPhysicalInterface(forceRefresh = false) {
     return picked;
 }
 
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-}
-
 async function testSingleNode(node, port = 25001, options = {}) {
     const bypassVpn = options.bypassVpn !== false;
     const directInterface = bypassVpn ? (options.directInterface || detectPhysicalInterface()) : null;
     const configPath = path.join(__dirname, `tmp_cfg_${port}_${Date.now()}.json`);
-    const xrayConfig = buildXrayConfig(node, port, { directInterface });
-
-    fs.writeFileSync(configPath, JSON.stringify(xrayConfig, null, 2), 'utf8');
-
-    let child = null;
+    const { name, protocol, host, rawLink } = node;
+    const base = { name, protocol, host, port: node.port, rawLink };
+    // Keep child process listeners local to this one result.
+    const controller = new AbortController();
+    const { signal } = controller;
+    const abort = () => controller.abort();
+    options.signal?.addEventListener('abort', abort, { once: true });
+    let child;
     try {
+        options.signal?.throwIfAborted();
+        const xrayConfig = buildXrayConfig(node, port, { directInterface });
+        fs.writeFileSync(configPath, JSON.stringify(xrayConfig), { mode: 0o600 });
         child = spawn(XRAY_PATH, ['run', '-c', configPath], {
-            windowsHide: true,
-            stdio: 'ignore'
+            windowsHide: true, stdio: 'ignore', signal
         });
-
-        // Give Xray 800ms to initialize and bind the port
-        await sleep(800);
-
-        const checkResult = await testNode(port);
-
-        return {
-            name: node.name,
-            protocol: node.protocol,
-            host: node.host,
-            port: node.port,
-            rawLink: node.rawLink,
-            ...checkResult
-        };
+        const exited = new Promise((_, reject) => {
+            child.on('error', err => reject(new Error('Ошибка запуска Xray (' + err.code + ')')));
+            child.once('exit', code => reject(new Error('Xray завершился (код ' + code + ')')));
+        });
+        await Promise.race([delay(800, undefined, { signal }), exited]);
+        const result = await Promise.race([testNode(port, signal), exited]);
+        return { ...base, ...result };
     } catch (err) {
-        return {
-            name: node.name,
-            protocol: node.protocol,
-            host: node.host,
-            port: node.port,
-            rawLink: node.rawLink,
-            alive: false,
-            error: err.message
-        };
+        return { ...base, alive: false, score: 0, error: err.message };
     } finally {
-        if (child) {
-            try {
-                child.kill();
-            } catch {}
+        options.signal?.removeEventListener('abort', abort);
+        if (child?.pid && child.exitCode === null && child.signalCode === null) {
+            const closed = new Promise(resolve => child.once('close', resolve));
+            abort();
+            await Promise.race([closed, delay(1000, undefined, { ref: false })]);
         }
-        if (fs.existsSync(configPath)) {
-            try {
-                fs.unlinkSync(configPath);
-            } catch {}
-        }
+        abort();
+        try { fs.unlinkSync(configPath); } catch {}
     }
 }
 

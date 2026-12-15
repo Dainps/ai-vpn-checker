@@ -1,133 +1,76 @@
-const { execFile } = require('child_process');
+const { execFile } = require('node:child_process');
 
-function runCurl(args, timeoutMs = 8000) {
-    return new Promise((resolve) => {
-        const t0 = Date.now();
-        execFile('curl.exe', args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
-            const latencyMs = Date.now() - t0;
-            if (err) {
-                return resolve({ ok: false, error: err.message, latencyMs });
-            }
-            resolve({ ok: true, stdout: stdout.trim(), latencyMs });
+function runCurl(args, signal) {
+    return new Promise(resolve => {
+        execFile('curl.exe', args, { timeout: 8000, maxBuffer: 1024 * 1024, signal,
+            windowsHide: true }, (err, stdout) => {
+            if (!err) return resolve({ stdout: stdout.trim() });
+            const error = err.code === 'ENOENT' ? 'Не найден curl.exe'
+                : err.code === 28 || err.killed ? 'Таймаут'
+                : err.name === 'AbortError' ? 'Остановлено' : 'Ошибка curl (' + err.code + ')';
+            resolve({ error });
         });
     });
 }
 
-async function testNode(proxyPort) {
-    const proxy = `http://127.0.0.1:${proxyPort}`;
+function parseResponse({ stdout = '', error }) {
+    const [codeText, seconds, redirect = ''] = stdout.split('|');
+    const code = Number(codeText) || 0;
+    const latency = code && Number.isFinite(Number(seconds)) ? Math.round(Number(seconds) * 1000) : null;
+    return { code, latency, redirect, status: code ? 'HTTP ' + code : error || 'Нет ответа' };
+}
 
-    // 1. IP & Geo via ip-api
-    const ipRes = await runCurl([
-        '-x', proxy,
-        '-s',
-        '--max-time', '6',
-        'http://ip-api.com/json'
-    ], 7000);
-
-    if (!ipRes.ok || !ipRes.stdout) {
-        return {
-            alive: false,
-            error: 'OFFLINE_OR_TIMEOUT',
-            latencyMs: ipRes.latencyMs
-        };
-    }
-
+function summarize(geoResult, responses) {
     let geo = {};
-    try {
-        geo = JSON.parse(ipRes.stdout);
-        if (geo.status !== 'success') {
-            return { alive: false, error: 'BAD_IP_RESPONSE', latencyMs: ipRes.latencyMs };
-        }
-    } catch {
-        return { alive: false, error: 'INVALID_JSON', latencyMs: ipRes.latencyMs };
+    let geoError = geoResult.error;
+    if (!geoError) {
+        try {
+            const data = JSON.parse(geoResult.stdout);
+            if (data.status === 'success') geo = data;
+            else geoError = 'Геолокация недоступна';
+        } catch { geoError = 'Некорректный ответ геосервиса'; }
     }
-
-    // 2. Parallel tests using curl.exe
-    const formatStr = '%{http_code}|%{time_total}|%{redirect_url}';
-
-    const [googleApiRes, geminiRes, chatgptRes, claudeRes] = await Promise.all([
-        // Google Generative Language API (Antigravity core endpoint).
-        // Passing a dummy key triggers:
-        // - 400 (API_KEY_INVALID) if the location/IP is ALLOWED by Google.
-        // - 403 (User location is not supported) if the IP is GEO-BLOCKED / BANNED by Google.
-        runCurl(['-x', proxy, '-s', '-o', 'NUL', '-w', formatStr, '--max-time', '7', 'https://generativelanguage.googleapis.com/v1beta/models?key=AIzaSyA4Q9TestDummyKey123'], 8000),
-        // Gemini Web
-        runCurl(['-x', proxy, '-s', '-o', 'NUL', '-w', formatStr, '--max-time', '7', 'https://gemini.google.com'], 8000),
-        // ChatGPT
-        runCurl(['-x', proxy, '-s', '-o', 'NUL', '-w', formatStr, '--max-time', '7', 'https://chatgpt.com'], 8000),
-        // Claude
-        runCurl(['-x', proxy, '-s', '-o', 'NUL', '-w', formatStr, '--max-time', '7', 'https://claude.ai'], 8000)
-    ]);
-
-    function parseCurlOut(res) {
-        if (!res.ok) return { code: 0, time: res.latencyMs, redirect: '', error: res.error };
-        const parts = res.stdout.split('|');
-        return {
-            code: parseInt(parts[0] || '0', 10),
-            time: Math.round(parseFloat(parts[1] || '0') * 1000) || res.latencyMs,
-            redirect: parts[2] || ''
-        };
+    const [api, gemini, chat, claude] = responses.map(parseResponse);
+    const captcha = gemini.redirect.includes('/sorry/');
+    const apiOk = [200, 400].includes(api.code);
+    const webOk = [200, 302, 303].includes(gemini.code) && !captcha;
+    function site({ code, status, latency }) {
+        return { ok: [200, 301, 302, 307, 308].includes(code), code, status, latency };
     }
-
-    const gApi = parseCurlOut(googleApiRes);
-    const gemini = parseCurlOut(geminiRes);
-    const chatgpt = parseCurlOut(chatgptRes);
-    const claude = parseCurlOut(claudeRes);
-
-    // Antigravity & Google Gemini:
-    // 1. Google API returns 400 (API_KEY_INVALID) when connection is accepted, but 403 when location is banned.
-    const isGoogleApiOk = gApi.code === 400 || gApi.code === 200;
-    // 2. Gemini web redirects to accounts.google.com (302) or loads (200). If blocked, redirects to /sorry/index.
-    const isGeminiOk = (gemini.code === 200 || gemini.code === 302 || gemini.code === 303) && !gemini.redirect.includes('/sorry/');
-    const antigravityOk = isGoogleApiOk && isGeminiOk;
-
-    // ChatGPT:
-    // 200 / 307 / 308 = OK. 403 = Cloudflare blocked.
-    const chatgptOk = [200, 301, 302, 307, 308].includes(chatgpt.code);
-
-    // Claude:
-    // 200 / 301 / 302 / 307 = OK. 403 = Datacenter IP blocked.
-    const claudeOk = [200, 301, 302, 307, 308].includes(claude.code);
-
-    let score = 0;
-    if (antigravityOk) score += 2;
-    if (chatgptOk) score += 1;
-    if (claudeOk) score += 1;
-
-    let antiStatusText = 'OK';
-    if (!isGoogleApiOk && gApi.code === 403) antiStatusText = '403 Геоблок API';
-    else if (!isGeminiOk && gemini.redirect.includes('/sorry/')) antiStatusText = 'Google Captcha';
-    else if (!isGoogleApiOk || !isGeminiOk) antiStatusText = `Ошибка (${gApi.code || gemini.code})`;
-
-    return {
-        alive: true,
-        latencyMs: ipRes.latencyMs,
-        ip: geo.query || 'Unknown',
-        country: geo.country || 'Unknown',
-        countryCode: geo.countryCode || '',
-        city: geo.city || '',
-        isp: geo.isp || geo.org || 'Unknown',
-        asn: geo.as || '',
-        isDatacenter: Boolean(geo.hosting),
-        ai: {
-            antigravity: {
-                ok: antigravityOk,
-                status: antiStatusText,
-                latency: gApi.time || gemini.time
-            },
-            openai: {
-                ok: chatgptOk,
-                status: chatgpt.code ? `HTTP ${chatgpt.code}` : 'Таймаут',
-                latency: chatgpt.time
-            },
-            claude: {
-                ok: claudeOk,
-                status: claude.code ? `HTTP ${claude.code}` : 'Таймаут',
-                latency: claude.time
-            }
+    const ai = {
+        antigravity: {
+            ok: apiOk && webOk,
+            status: 'API — ' + api.status + ', Gemini — ' + gemini.status + (captcha ? ' (капча)' : ''),
+            latency: api.latency,
+            apiCode: api.code, geminiCode: gemini.code, geminiLatency: gemini.latency
         },
-        score
+        openai: site(chat),
+        claude: site(claude)
+    };
+    const times = [api, gemini, chat, claude].map(r => r.latency).filter(Number.isFinite);
+    const alive = !geoError || [api, gemini, chat, claude].some(r => r.code);
+    return {
+        latencyMetric: 'http-mean', alive, error: alive ? undefined : 'Нет ответов HTTP', geoError,
+        latencyMs: times.length ? Math.round(times.reduce((a, b) => a + b, 0) / times.length) : null,
+        ip: geo.query, country: geo.country, countryCode: geo.countryCode, city: geo.city,
+        isp: geo.isp || geo.org, asn: geo.as, isDatacenter: Boolean(geo.hosting),
+        ai, score: 2 * Number(ai.antigravity.ok) + Number(ai.openai.ok) + Number(ai.claude.ok)
     };
 }
 
-module.exports = { testNode };
+async function testNode(proxyPort, signal) {
+    const proxy = 'http://127.0.0.1:' + proxyPort;
+    const geo = await runCurl(['-x', proxy, '-s', '--max-time', '6', 'http://ip-api.com/json'], signal);
+    signal?.throwIfAborted();
+    const urls = [
+        'https://generativelanguage.googleapis.com/v1beta/models?key=AIzaSyA4Q9TestDummyKey123',
+        'https://gemini.google.com', 'https://chatgpt.com', 'https://claude.ai'
+    ];
+    const responses = await Promise.all(urls.map(url => runCurl([
+        '-x', proxy, '-s', '-o', 'NUL', '-w', '%{http_code}|%{time_total}|%{redirect_url}',
+        '--max-time', '7', url
+    ], signal)));
+    return summarize(geo, responses);
+}
+
+module.exports = { testNode, summarize };
