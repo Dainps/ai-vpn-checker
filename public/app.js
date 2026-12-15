@@ -71,7 +71,15 @@ const hwidKey = 'ai_vpn_checker_hwid';
 let hwid = read(hwidKey) || '';
 let userAgent = read('ua') || 'v2rayN/7.0';
 let issues = [];
-$('health').onclick = $('settings').onclick = () => {
+const otherHost = { '127.0.0.1': 'localhost', localhost: '127.0.0.1' }[location.hostname];
+if (otherHost) {
+    const other = new URL('/', location.origin);
+    other.hostname = otherHost;
+    $('otherOrigin').href = other.href;
+    $('otherOrigin').textContent = 'Открыть приложение на ' + other.host;
+    $('originNote').hidden = false;
+}
+$('subscription').onclick = $('health').onclick = $('settings').onclick = () => {
     $('hwid').value = hwid;
     $('remember').checked = !!read(hwidKey);
     $('ua').value = userAgent;
@@ -84,9 +92,17 @@ $('options').onsubmit = event => {
     $('prefs').close();
     persist('ua', userAgent);
     persist(hwidKey, $('remember').checked ? hwid : '');
+    updateSource();
     notify('Настройки применены');
 };
-$('links').oninput = () => { $('clear').hidden = !$('links').value; };
+function updateSource() {
+    const text = $('links').value;
+    $('clear').hidden = !text;
+    $('subscription').hidden = !/^\s*https?:\/\//im.test(text);
+    $('subscription').textContent = 'Настройки подписки · ' + (hwid ? 'HWID указан' : 'HWID не указан');
+}
+$('links').oninput = updateSource;
+updateSource();
 function addText(value) {
     const current = $('links').value.trim();
     if (current && value.trim() && [current, value.trim()].some(v => v.startsWith('[') || v.startsWith('{'))) {
@@ -314,7 +330,7 @@ let paused = false;
 function busy(active) {
     $('start').hidden = active;
     $('controls').hidden = !active;
-    for (const key of ['links','paste','clear','file','direct']) $(key).disabled = active;
+    for (const key of ['links','paste','clear','file','direct','subscription']) $(key).disabled = active;
     $('pause').disabled = $('stop').disabled = true;
     paused = false;
     $('pause').replaceChildren(icon('pause'), 'Пауза');
@@ -379,7 +395,7 @@ $('start').onclick = async () => {
                     total = event.total;
                     reset();
                     refresh();
-                    warn(event.warnings.join(' · '));
+                    warn(event.warnings.join('\n'));
                     $('state').textContent = 'Проверка';
                     $('pause').disabled = false;
                     break;

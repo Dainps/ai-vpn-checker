@@ -78,7 +78,7 @@ function createServer({ check = diagnostics, expand = expandInput, test, save = 
                 scan.signal.throwIfAborted();
                 const warnings = nodes.warnings || [];
                 if (!nodes.length) {
-                    send({ type: 'error', error: warnings.join(' · ') || 'Нет подходящих конфигураций. Проверьте формат ссылок.' });
+                    send({ type: 'error', error: warnings.join('\n') || 'Нет подходящих конфигураций. Проверьте формат ссылок.' });
                     return;
                 }
                 send({ type: 'ready', total: nodes.length, warnings });

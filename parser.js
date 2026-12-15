@@ -6,7 +6,7 @@ const https = require('https');
 function fetchSubscription(url, options = {}, redirectCount = 0) {
     return new Promise((resolve, reject) => {
         if (redirectCount > 5) return reject(new Error('Too many redirects'));
-        const client = url.startsWith('https:') ? https : http;
+        const client = /^https:/i.test(url) ? https : http;
         const headers = {
             'User-Agent': options.userAgent || 'v2rayN/7.0',
             'Accept': '*/*'
@@ -30,17 +30,7 @@ function fetchSubscription(url, options = {}, redirectCount = 0) {
             res.setEncoding('utf8');
             res.on('error', reject);
             res.on('data', chunk => data += chunk);
-            res.on('end', () => {
-                const text = data.trim();
-                if (text.startsWith('[') || text.startsWith('{')) {
-                    return resolve(text);
-                }
-                try {
-                    const decoded = Buffer.from(text, 'base64').toString('utf-8');
-                    if (decoded.includes('://')) return resolve(decoded);
-                } catch {}
-                resolve(text);
-            });
+            res.on('end', () => resolve(decodeExport(data)));
         }).on('error', reject);
         request.on('timeout', () => request.destroy(new Error('Таймаут подписки')));
     });
@@ -446,68 +436,96 @@ function parseShadowsocks(raw) {
     }
 }
 
-async function expandInput(inputData, options = {}) {
-    const trimmedAll = (inputData || '').trim();
-    const warnings = [];
-    const directNodes = [];
-    const allLinks = [];
+const unsupportedApp = /приложение\s+не\s+поддерживается|unsupported (?:app|client)|(?:app|application|client) (?:is )?not supported/i;
+const unsupportedHelp = 'Провайдер сообщил «Приложение не поддерживается». Уточните у него, доступен ли экспорт ссылок или Xray JSON.';
 
-    if (trimmedAll.startsWith('[') || trimmedAll.startsWith('{')) {
-        directNodes.push(...parseXrayJsonConfigs(trimmedAll));
-    } else {
-        const rawLines = trimmedAll.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-        for (const line of rawLines) {
-            options.signal?.throwIfAborted();
-            if (line.startsWith('http://') || line.startsWith('https://')) {
-                try {
-                    const subText = await fetchSubscription(line, options);
-                    if (subText.startsWith('[') || subText.startsWith('{')) {
-                        const jNodes = parseXrayJsonConfigs(subText);
-                        directNodes.push(...jNodes);
-                    } else {
-                        const subLines = subText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-                        for (const sl of subLines) {
-                            if (sl.includes('0.0.0.0') || sl.includes('00000000-0000-0000-0000-000000000000')) {
-                                const hashIdx = sl.indexOf('#');
-                                if (hashIdx !== -1) {
-                                    try { warnings.push(decodeURIComponent(sl.slice(hashIdx + 1)).trim()); } catch {}
-                                }
-                            }
-                        }
-                        allLinks.push(...subLines);
-                    }
-                } catch (err) {
-                    options.signal?.throwIfAborted();
-                    warnings.push('Ошибка загрузки подписки — ' + (err.code || (/^(HTTP \d+|Таймаут подписки)$/.test(err.message) ? err.message : 'нет ответа')));
+function decodeExport(data) {
+    const text = data.trim();
+    if (!/^[\w+/\s=-]+$/.test(text)) return text;
+    const decoded = Buffer.from(text, 'base64').toString('utf8').trim();
+    // Decode one envelope only. Do not treat arbitrary text as Base64.
+    return /^(?:\[|\{)|(?:^|\n)\s*(?:ss|trojan|vless|vmess):\/\//i.test(decoded)
+        || unsupportedApp.test(decoded) ? decoded : text;
+}
+
+function readProfiles(text, warn) {
+    const json = text.startsWith('[') || text.startsWith('{');
+    const nodes = json ? parseXrayJsonConfigs(text) : [];
+    let unsupported = false;
+    let placeholder = false;
+    if (!json && !text.startsWith('<')) {
+        for (const raw of text.split(/\r?\n/)) {
+            const line = raw.trim();
+            if (!line || line.startsWith('#')) continue;
+            try {
+                const node = parseLink(line);
+                if (node) {
+                    nodes.push(node);
+                } else if (line.includes('0.0.0.0') || line.includes('00000000-0000-0000-0000-000000000000')) {
+                    placeholder = true;
+                    const label = decodeURIComponent(line.slice(line.indexOf('#') + 1).replace(/\+/g, ' '));
+                    if (unsupportedApp.test(label)) unsupported = true;
+                    else if (/hwid/i.test(label)) warn('Провайдер сообщил о проблеме с HWID. Проверьте настройки подписки.');
                 }
-            } else {
-                allLinks.push(line);
+            } catch { warn('Пропущена некорректная ссылка'); }
+        }
+    }
+    if (unsupported || (!nodes.length && unsupportedApp.test(text))) warn(unsupportedHelp);
+    else if (!nodes.length) {
+        if (placeholder) warn('Получены только служебные записи без серверов.');
+        else if (text.startsWith('<')) warn('Вместо конфигураций получена HTML-страница. Проверьте адрес подписки.');
+        else if (json) warn('В JSON нет поддерживаемых конфигураций Xray.');
+        else if (!text) warn('Получен пустой ответ.');
+        else warn('Не удалось распознать формат подписки.');
+    }
+    return nodes;
+}
+
+async function expandInput(inputData, options = {}) {
+    const text = (inputData || '').trim();
+    const warnings = new Set();
+    const seen = new Set();
+    const nodes = [];
+
+    function addProfiles(data, prefix = '') {
+        const warn = msg => warnings.add(prefix + msg);
+        for (const node of readProfiles(data, warn)) {
+            if (typeof node.host !== 'string' || !node.host || !(node.uuid || node.password)
+                || !Number.isInteger(node.port) || node.port < 1 || node.port > 65535) {
+                warn('Пропущена конфигурация без адреса, порта или данных подключения');
+                continue;
+            }
+            const key = JSON.stringify(buildXrayConfig(node, 0).outbounds);
+            if (!seen.has(key)) {
+                seen.add(key);
+                nodes.push(node);
             }
         }
     }
 
-    const seen = new Set();
-    const nodes = [];
-    const candidates = [...directNodes];
-    for (const link of allLinks) {
-        try {
-            const node = parseLink(link);
-            if (node) candidates.push(node);
-        } catch { warnings.push('Пропущена некорректная ссылка'); }
-    }
-
-    for (const node of candidates) {
-        if (typeof node.host !== 'string' || !node.host || !(node.uuid || node.password) || !Number.isInteger(node.port) || node.port < 1 || node.port > 65535) {
-            warnings.push('Пропущена конфигурация без адреса, порта или данных подключения');
+    // Only explicit input lines can initiate downloads. Exported data is parsed locally.
+    const direct = [];
+    let count = 0;
+    for (const raw of text.split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line) continue;
+        if (!/^https?:\/\//i.test(line) || text.startsWith('[') || text.startsWith('{')) {
+            direct.push(line);
             continue;
         }
-        const key = JSON.stringify(buildXrayConfig(node, 0).outbounds);
-        if (!seen.has(key)) {
-            seen.add(key);
-            nodes.push(node);
+        options.signal?.throwIfAborted();
+        const prefix = 'Подписка №' + (++count) + ' — ';
+        try {
+            const data = await fetchSubscription(line, options);
+            addProfiles(data, prefix);
+        } catch (err) {
+            options.signal?.throwIfAborted();
+            const reason = err.code || (/^(HTTP \d+|Таймаут подписки)$/.test(err.message) ? err.message : 'нет ответа');
+            warnings.add(prefix + 'ошибка загрузки (' + reason + ')');
         }
     }
-    nodes.warnings = [...new Set(warnings)];
+    if (direct.length) addProfiles(decodeExport(direct.join('\n')));
+    nodes.warnings = [...warnings];
     return nodes;
 }
 

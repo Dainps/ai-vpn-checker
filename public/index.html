@@ -40,6 +40,7 @@
           <textarea id="links" spellcheck="false" placeholder="Вставьте ссылки или URL подписки, по одной на строку&#10;VLESS, VMess, Trojan, Shadowsocks или Xray JSON"></textarea>
           <button id="clear" class="icon" data-icon="x" title="Очистить" aria-label="Очистить список" hidden></button>
         </div>
+        <button id="subscription" class="text" type="button" hidden></button>
         <div class="bar bottom">
           <label class="switch"><input type="checkbox" id="direct" checked>Мимо системного VPN</label>
           <button id="start" class="primary" data-icon="play">Начать проверку</button>
@@ -129,6 +130,9 @@
       <label>User-Agent подписки<select id="ua"><option>v2rayN/7.0</option><option>Happ/4.3.0</option><option>v2RayTun/2.0</option></select></label>
       <label>HWID устройства<input id="hwid" type="password" placeholder="Если требуется для подписки" autocomplete="off"></label>
       <label class="switch"><input id="remember" type="checkbox">Запомнить HWID в этом браузере</label>
+      <div id="originNote" hidden>Браузер хранит настройки localhost и 127.0.0.1 отдельно.
+        <a id="otherOrigin" target="_blank" rel="noopener noreferrer"></a>
+      </div>
       <section><h3>Диагностика</h3><div id="info"></div>
         <details><summary>Настроить Xray и число проверок</summary>
           <label>Путь к xray.exe<input id="path" spellcheck="false"></label>
