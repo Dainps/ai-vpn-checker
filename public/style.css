@@ -174,3 +174,17 @@ details input { width:100% }
 #originNote { color:var(--muted); font-size:13px }
 #otherOrigin { color:var(--accent); display:block; margin-top:4px }
 #warning { white-space:pre-line }
+#duplicates { padding:0 24px 16px; font-size:13px }
+.matchBar { display:flex; flex-wrap:wrap; gap:8px; align-items:center }
+.matchBar strong { margin-right:4px }
+.matchBar button { min-height:32px; font-size:12px; color:var(--muted) }
+.matchBar b { color:var(--accent) }
+.matchBar button[aria-pressed=true] { border-color:var(--accent); color:var(--accent); background:var(--hover) }
+#matchHint { margin-top:9px; color:var(--muted); font-size:12px }
+.matchTag { margin:5px 4px 0 0; font-size:11px; background:var(--hover); border:0; color:var(--accent); min-height:24px; padding:2px 6px; display:inline-flex; white-space:normal }
+.matchTag:hover { text-decoration:underline }
+.matchDetail { margin-bottom:5px; color:var(--ink) }
+@media(max-width:650px) {
+    #duplicates { padding-inline:15px }
+    .matchBar strong { width:100% }
+}

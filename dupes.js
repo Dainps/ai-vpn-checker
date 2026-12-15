@@ -1,118 +1,58 @@
 #!/usr/bin/env node
-// Поиск дублей в списке прокси-узлов.
-//
-// Использование:
-//   node dupes.js [файл]      (по умолчанию links.txt)
-//
-// В файле могут быть как готовые ссылки (vless://, vmess://, trojan://, ss://),
-// так и URL подписок: они будут скачаны и разобраны.
-//
-// Уровни сравнения:
-//   1. endpoint  host:port                    (адрес сервера)
-//   2. узел      endpoint + uuid/пароль       (один и тот же вход на сервер)
-//   3. клон      полное совпадение параметров (включая REALITY pbk/sid, sni, path)
+// node dupes.js [links.txt] or node dupes.js --results [results.json]
+const fs = require('node:fs');
+const path = require('node:path');
+const { expandInput } = require('./parser');
+const { duplicateReport, endpointKey } = require('./public/duplicates');
 
-const fs = require('fs');
-const path = require('path');
-const { parseLink, fetchSubscription } = require('./parser');
-
-const file = process.argv[2] || path.join(__dirname, 'links.txt');
-
-function keyIdentity(n) {
-    return `${n.endpoint}|${n.uuid || n.password || ''}`;
+function names(row) {
+    return [row.name, ...(row.aliases || [])].join(' / ');
 }
 
-function keyClone(n) {
-    return `${keyIdentity(n)}|${JSON.stringify(n.streamSettings)}`;
+function printGroups(title, groups) {
+    console.log('\n' + title + ' — ' + groups.size);
+    for (const [key, rows] of groups) {
+        console.log('  ' + key);
+        for (const row of rows) console.log('    ' + names(row));
+    }
 }
 
-async function collect(text) {
-    const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    const nodes = [];
-    const errors = [];
-
-    for (const line of lines) {
-        if (/^https?:\/\//i.test(line)) {
-            try {
-                const sub = await fetchSubscription(line);
-                const inner = sub.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-                for (const l of inner) {
-                    const n = parseLink(l);
-                    if (n) nodes.push(n);
-                }
-                if (inner.length === 1 && inner[0].includes('0.0.0.0:1')) {
-                    errors.push({ url: line, reason: 'сервер вернул только заглушку (требуется HWID)' });
-                }
-            } catch (e) {
-                errors.push({ url: line, reason: e.message });
-            }
-        } else {
-            const n = parseLink(line);
-            if (n) nodes.push(n);
+async function main() {
+    const saved = process.argv[2] === '--results';
+    const file = process.argv[saved ? 3 : 2] || path.join(__dirname, saved ? 'results.json' : 'links.txt');
+    const text = fs.readFileSync(file, 'utf8');
+    // Saved reports are always read offline. Do not fetch any URLs in their fields.
+    const rows = saved ? JSON.parse(text) : await expandInput(text);
+    if (!Array.isArray(rows)) throw new Error('Ожидался файл results.json');
+    for (const warning of rows.warnings || []) console.warn(warning);
+    const report = duplicateReport(rows);
+    console.log('Конфигураций — ' + rows.length);
+    if (saved && rows.some(r => !r.occurrences)) {
+        console.log('В старом отчёте нет данных о копиях. Загрузите исходную подписку повторно.');
+    } else {
+        console.log('Повторных записей — ' + report.copies);
+        for (const row of report.exact) console.log('  ×' + row.occurrences + ' ' + names(row));
+    }
+    printGroups('Общий адрес и порт', report.endpoint);
+    if (saved) {
+        printGroups('Общий выходной IP', report.exit);
+    } else {
+        const identities = new Map();
+        for (const row of rows) {
+            const key = JSON.stringify([endpointKey(row), row.protocol, row.uuid || row.password]);
+            if (!identities.has(key)) identities.set(key, []);
+            identities.get(key).push(row);
+        }
+        console.log('\nОдинаковые данные подключения при разных настройках');
+        for (const group of identities.values()) {
+            if (group.length > 1) console.log('  ' + endpointKey(group[0]) + ' — ' + group.map(names).join(' · '));
         }
     }
-
-    for (const n of nodes) n.endpoint = `${n.host}:${n.port}`.toLowerCase();
-    return { nodes, errors };
+    if (report.endpoint.size || report.exit.size)
+        console.log('Совпадение адреса или IP само по себе не доказывает, что сервер один.');
 }
 
-function group(nodes, keyFn) {
-    const map = new Map();
-    for (const n of nodes) {
-        const k = keyFn(n);
-        if (!map.has(k)) map.set(k, []);
-        map.get(k).push(n);
-    }
-    return map;
-}
-
-function printGroups(title, map, nodesCount) {
-    const dups = [...map.entries()].filter(([, v]) => v.length > 1).sort((a, b) => b[1].length - a[1].length);
-    console.log(`\n${title}: групп ${map.size}, из них с дублями ${dups.length}`);
-    for (const [k, v] of dups.slice(0, 15)) {
-        console.log(`  x${v.length}  ${k.split('|')[0]}`);
-        for (const n of v.slice(0, 6)) console.log(`        ${n.name}`);
-        if (v.length > 6) console.log(`        ... ещё ${v.length - 6}`);
-    }
-    return dups.length;
-}
-
-(async () => {
-    if (!fs.existsSync(file)) {
-        console.error(`Файл не найден: ${file}`);
-        process.exit(1);
-    }
-    const { nodes, errors } = await collect(fs.readFileSync(file, 'utf8'));
-
-    console.log(`Источник: ${file}`);
-    console.log(`Разобрано узлов: ${nodes.length}`);
-    for (const e of errors) console.log(`  ошибка: ${e.url} -> ${e.reason}`);
-
-    if (nodes.length === 0) {
-        console.log('\nУзлов нет, анализировать нечего.');
-        process.exit(0);
-    }
-
-    const byEndpoint = group(nodes, n => n.endpoint);
-    const byNode = group(nodes, keyIdentity);
-    const byClone = group(nodes, keyClone);
-
-    printGroups('Одинаковые адреса (host:port)', byEndpoint, nodes.length);
-    printGroups('Одинаковые входы (адрес + uuid/пароль)', byNode, nodes.length);
-    printGroups('Полные клоны (все параметры совпадают)', byClone, nodes.length);
-
-    console.log('\nИтого:');
-    console.log(`  строк в списке:           ${nodes.length}`);
-    console.log(`  уникальных серверов:      ${byEndpoint.size}`);
-    console.log(`  уникальных конфигураций:  ${byNode.size}`);
-    console.log(`  полностью идентичных:     ${byClone.size}`);
-
-    const unique = byEndpoint.size;
-    if (unique === 1) {
-        console.log(`\nВердикт: все ${nodes.length} записей ведут на один сервер.`);
-    } else if (nodes.length / unique >= 3) {
-        console.log(`\nВердикт: ${nodes.length} записей на ${unique} серверов, в среднем x${(nodes.length / unique).toFixed(1)} копий на сервер.`);
-    } else {
-        console.log(`\nВердикт: список выглядит как набор разных серверов.`);
-    }
-})();
+main().catch(err => {
+    console.error(err instanceof SyntaxError ? 'Ошибка чтения JSON' : err.message);
+    process.exitCode = 1;
+});

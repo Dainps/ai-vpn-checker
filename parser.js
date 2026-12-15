@@ -481,10 +481,19 @@ function readProfiles(text, warn) {
     return nodes;
 }
 
+// Compare effective settings, ignoring display labels and JSON property order.
+function profileKey(node) {
+    const normalized = { ...node, host: node.host.toLowerCase() };
+    return JSON.stringify(buildXrayConfig(normalized, 0).outbounds, (_, value) => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+        return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+    });
+}
+
 async function expandInput(inputData, options = {}) {
     const text = (inputData || '').trim();
     const warnings = new Set();
-    const seen = new Set();
+    const seen = new Map();
     const nodes = [];
 
     function addProfiles(data, prefix = '') {
@@ -495,9 +504,14 @@ async function expandInput(inputData, options = {}) {
                 warn('Пропущена конфигурация без адреса, порта или данных подключения');
                 continue;
             }
-            const key = JSON.stringify(buildXrayConfig(node, 0).outbounds);
-            if (!seen.has(key)) {
-                seen.add(key);
+            const key = profileKey(node);
+            const match = seen.get(key);
+            if (match) {
+                match.node.occurrences++;
+                match.names.add(node.name);
+            } else {
+                node.occurrences = 1;
+                seen.set(key, { node, names: new Set([node.name]) });
                 nodes.push(node);
             }
         }
@@ -525,6 +539,10 @@ async function expandInput(inputData, options = {}) {
         }
     }
     if (direct.length) addProfiles(decodeExport(direct.join('\n')));
+    for (const { node, names } of seen.values()) {
+        names.delete(node.name);
+        if (names.size) node.aliases = [...names];
+    }
     nodes.warnings = [...warnings];
     return nodes;
 }

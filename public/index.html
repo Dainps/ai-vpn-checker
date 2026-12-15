@@ -6,6 +6,7 @@
   <title>AI VPN Checker</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
+  <script defer src="/duplicates.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -81,7 +82,7 @@
         </div>
       </div>
       <div class="filters">
-        <label class="search" data-icon="search"><input type="search" id="search" placeholder="Поиск по имени или адресу" aria-label="Поиск по имени или адресу"></label>
+        <label class="search" data-icon="search"><input type="search" id="search" placeholder="Поиск по названию, адресу или IP" aria-label="Поиск по названию, адресу или IP"></label>
         <select id="country" aria-label="Страна"><option value="">Все страны</option></select>
         <select id="protocol" aria-label="Протокол"><option value="">Все протоколы</option></select>
         <select id="status" aria-label="Статус">
@@ -92,6 +93,15 @@
         </select>
         <button id="reset" class="icon" data-icon="reset" title="Сбросить фильтры" aria-label="Сбросить фильтры"></button>
       </div>
+      <section id="duplicates" aria-label="Совпадения в полном списке" hidden>
+        <div class="matchBar">
+          <strong>Совпадения</strong>
+          <button data-match="exact" aria-pressed="false">Копии конфигураций <b id="exactCount">0</b></button>
+          <button data-match="endpoint" aria-pressed="false">Общий адрес и порт <b id="endpointCount">0</b></button>
+          <button data-match="exit" aria-pressed="false">Общий выходной IP <b id="exitCount">0</b></button>
+        </div>
+        <p id="matchHint"></p>
+      </section>
       <table>
         <thead><tr>
           <th><button data-sort="name">Сервер</button></th>

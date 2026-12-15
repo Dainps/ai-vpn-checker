@@ -151,9 +151,47 @@ function updateSelect(key) {
     select.replaceChildren(select.options[0], ...options.map(v => new Option(key === 'protocol' ? v.toUpperCase() : v, v)));
     select.value = options.includes(previous) ? previous : '';
 }
+let report = duplicateReport([]);
+let matchMode = '';
+const matchButtons = document.querySelectorAll('[data-match]');
+const hints = {
+    exact: 'Одинаковые параметры проверки объединены в одну строку. Нажмите на метку, чтобы увидеть исходные названия.',
+    endpoint: 'Совпали адрес и порт подключения. Параметры конфигураций различаются.',
+    exit: 'Через один IP могут выходить разные серверы. Страна в таблице определена по IP, страна в названии указана провайдером.'
+};
+function showMatches() {
+    $('duplicates').hidden = !rows.length;
+    for (const btn of matchButtons) {
+        const mode = btn.dataset.match;
+        const count = mode === 'exact' ? report.exact.length : report[mode].size;
+        $(mode + 'Count').textContent = count;
+        btn.disabled = !count;
+        btn.setAttribute('aria-pressed', mode === matchMode);
+    }
+    const summary = rows.some(r => !r.occurrences)
+        ? 'Старый отчёт не содержит исходных названий. Для поиска копий заново загрузите подписку. '
+        : report.copies ? 'Объединено повторных записей — ' + report.copies + '. ' : '';
+    $('matchHint').textContent = summary + (hints[matchMode] ||
+        'Числа показывают количество групп во всём отчёте. Общий адрес или IP не доказывает, что сервер один.');
+}
+for (const btn of matchButtons) {
+    btn.onclick = () => {
+        matchMode = matchMode === btn.dataset.match ? '' : btn.dataset.match;
+        page = 0;
+        render();
+    };
+}
+function matchKey(row) {
+    if (matchMode === 'endpoint') return endpointKey(row);
+    if (matchMode === 'exit') return exitKey(row);
+    return '';
+}
 function matches(r) {
+    if (matchMode === 'exact' && !(r.occurrences > 1)) return false;
+    if (matchMode && matchMode !== 'exact' && !report[matchMode].has(matchKey(r))) return false;
     const q = $('search').value.trim().toLowerCase();
-    if (!(r.name + ' ' + r.host).toLowerCase().includes(q)) return false;
+    if (q && ![r.name, ...(r.aliases || []), r.host, r.ip, endpointKey(r)]
+        .some(value => value && value.toLowerCase().includes(q))) return false;
     if (['country', 'protocol'].some(key => $(key).value && $(key).value !== r[key])) return false;
     switch ($('status').value) {
         case 'up': return r.alive;
@@ -165,6 +203,10 @@ function matches(r) {
     }
 }
 function compare(a, b) {
+    if (matchMode === 'endpoint' || matchMode === 'exit') {
+        const groupOrder = collator.compare(matchKey(a), matchKey(b));
+        if (groupOrder) return groupOrder;
+    }
     const value = r => services.includes(sort) ? Number(r.ai?.[sort]?.ok ?? -1)
         : sort === 'score' ? (r.alive ? r.score || 0 : -1) : r[sort];
     const x = value(a), y = value(b);
@@ -194,6 +236,20 @@ function renderRow(r, body) {
     }
     const server = cell('');
     server.append(el('strong', r.name), el('small', r.protocol.toUpperCase() + ' · ' + r.host));
+    const address = endpointKey(r);
+    const exit = exitKey(r);
+    const byAddress = report.endpoint.get(address);
+    const byExit = report.exit.get(exit);
+    function tag(text) {
+        const button = el('button', text, 'matchTag');
+        button.onclick = () => toggle.click();
+        server.append(button);
+    }
+    if (r.occurrences > 1) tag('Одна конфигурация ×' + r.occurrences);
+    if (byAddress) tag('Адрес ×' + byAddress.length);
+    if (byExit) tag('IP ×' + byExit.length);
+    if (matchMode === 'exit') server.append(el('small', exit));
+    if (matchMode === 'endpoint') server.append(el('small', address));
     cell(r.country || '—', 'Страна').append(el('small', r.city || ''));
     cell(r.latencyMs ?? '—', 'HTTP, мс');
     services.forEach((key, index) => {
@@ -227,9 +283,19 @@ function renderRow(r, body) {
         const extra = el('tr', '', 'details');
         const td = el('td');
         td.colSpan = 8;
-        td.append(el('div', [r.host + ':' + r.port, r.ip, r.isp, r.asn].filter(Boolean).join(' · ')));
+        if (r.occurrences > 1) {
+            td.append(el('div', 'Одинаковые настройки (' + r.occurrences + ' записей) — ' +
+                [r.name, ...(r.aliases || [])].join(' · '), 'matchDetail'));
+        }
+        for (const [group, label] of [[byAddress, 'Адрес и порт ' + address], [byExit, 'Выходной IP ' + exit]]) {
+            if (!group) continue;
+            const others = group.filter(item => item !== r).map(item =>
+                [item.name, ...(item.aliases || [])].join(' / ') + ' (' + endpointKey(item) + ')');
+            td.append(el('div', label + ' — совпадение с «' + others.join('», «') + '»', 'matchDetail'));
+        }
+        td.append(el('div', [address, exit && 'Выходной IP ' + exit, r.isp, r.asn].filter(Boolean).join(' · ')));
         if (r.error || r.geoError) td.append(el('div', [r.error, r.geoError].filter(Boolean).join(' · '), 'amber'));
-        services.forEach((key, i) => td.append(el('div', labels[i] + ' — ' + serviceText(r.ai?.[key]))));
+        if (r.ai) services.forEach((key, i) => td.append(el('div', labels[i] + ' — ' + serviceText(r.ai[key]))));
         extra.append(td);
         body.append(extra);
     }
@@ -238,6 +304,7 @@ function best() {
     return visible.filter(r => r.alive && (r.ai?.antigravity?.ok || r.score >= 2));
 }
 function render() {
+    showMatches();
     visible = rows.filter(matches).sort(compare);
     const count = visible.length;
     page = Math.max(0, Math.min(page, Math.ceil(count / pageSize) - 1));
@@ -260,12 +327,14 @@ function render() {
     $('rows').replaceChildren(body);
 }
 function refresh() {
+    report = duplicateReport(rows);
     updateStats();
     updateSelect('country');
     updateSelect('protocol');
     render();
 }
 function reset() {
+    matchMode = '';
     for (const key of ['search','country','protocol','status']) $(key).value = '';
     page = 0;
     render();
@@ -304,8 +373,9 @@ $('csv').onclick = () => {
         const s = String(value ?? '').replace(/"/g, '""');
         return '"' + (/^\s*[=+@-]/.test(s) ? "'" : '') + s + '"';
     }
-    const data = [['Сервер', 'Адрес', 'Протокол', 'Страна', 'HTTP, мс', ...labels, 'Балл', 'Диагностика'],
-        ...exportRows.map(r => [r.name, r.host, r.protocol, r.country, r.latencyMs,
+    const data = [['Сервер', 'Другие названия', 'Записей', 'Адрес', 'Порт', 'Выходной IP', 'Протокол', 'Страна', 'HTTP, мс', ...labels, 'Балл', 'Диагностика'],
+        ...exportRows.map(r => [r.name, (r.aliases || []).join(' | '), r.occurrences ?? '', r.host, r.port,
+            exitKey(r), r.protocol, r.country, r.latencyMs,
             ...services.map(k => r.ai?.[k]?.status), r.score, r.error || r.geoError])];
     const csv = data.map(fields => fields.map(quote).join(';')).join('\r\n');
     downloadFile('ai-vpn-report.csv', new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' }));

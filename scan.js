@@ -33,6 +33,10 @@ class Scan {
                 const node = nodes[next++];
                 const result = await test(node, 25100 + id * 5, { ...options, signal: this.signal });
                 if (this.signal.aborted) return;
+                if (node.occurrences) {
+                    result.occurrences = node.occurrences;
+                    if (node.aliases) result.aliases = node.aliases;
+                }
                 results.push(result);
                 report(result, results.length, nodes.length);
             }

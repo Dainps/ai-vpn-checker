@@ -10,6 +10,7 @@ const { version } = require('./package.json');
 
 const assets = new Map([
     ['/', ['index.html', 'text/html']],
+    ['/duplicates.js', ['duplicates.js', 'text/javascript']],
     ['/app.js', ['app.js', 'text/javascript']],
     ['/style.css', ['style.css', 'text/css']]
 ]);
